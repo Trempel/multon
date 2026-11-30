@@ -1,0 +1,12 @@
+forCompile\Order.class
+forCompile\Product.class
+forCompile\ProductRepository.class
+forCompile\OrderRequest.class
+forCompile\OrderApplication.class
+OrderControllerFixed$1.class
+OrderController.class
+OrderControllerFixed$OrderResponse.class
+forCompile\OrderRepository.class
+OrderControllerFixed$CreateOrderRequest.class
+OrderControllerFixed$OrderCreatedEvent.class
+OrderControllerFixed.class
