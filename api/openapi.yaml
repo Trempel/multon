@@ -1,0 +1,369 @@
+openapi: 3.0.3
+info:
+  title: Customer Portal — Orders API
+  version: 1.0.0
+  description: |
+    Оформление и отслеживание заказов клиентского портала.
+
+    Оформление асинхронное: `POST /orders` сохраняет заказ в портале и возвращает `202 Accepted`.
+    Регистрация в SAP S/4HANA происходит в фоне; итоговый статус и номер заказа SAP приходят
+    через `GET /orders/{orderId}` или поток событий `GET /orders/events` (SSE).
+
+    **Идемпотентность.** Каждый `POST /orders` обязан нести заголовок `Idempotency-Key` (UUID),
+    который фронтенд генерирует один раз при открытии формы оформления и переиспользует при любых
+    повторах (двойной клик, повтор после сетевой ошибки). Повтор с тем же ключом и тем же телом
+    возвращает уже созданный заказ (`200`), с другим телом — `409`.
+
+    **Аутентификация.** Bearer JWT портала. `customerId` (sold-to в SAP) и `userId` берутся
+    только из токена, никогда из тела запроса.
+servers:
+  - url: https://portal.example.com/api/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: Orders
+    description: Оформление и отслеживание заказов клиентом
+  - name: Internal
+    description: Операции поддержки, доступны только роли `support`
+
+paths:
+  /orders:
+    post:
+      tags: [Orders]
+      operationId: placeOrder
+      summary: Оформить заказ
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlaceOrderRequest'
+            example:
+              shipToId: "0000412233"
+              expectedTotal: 154300.00
+              items:
+                - { lineNo: 10, materialNumber: "100045871", quantity: 40, uom: "ST" }
+                - { lineNo: 20, materialNumber: "100045990", quantity: 12.5, uom: "KG" }
+      responses:
+        '202':
+          description: Заказ принят порталом и поставлен в очередь на регистрацию в SAP
+          headers:
+            Location:
+              schema: { type: string }
+              example: /api/v1/orders/9b0d6c1e-3a1f-4f4a-9a57-1e0c3b8f2d11
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '200':
+          description: Повтор запроса с тем же `Idempotency-Key` — возвращён ранее созданный заказ
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: |
+            `Idempotency-Key` уже использован с другим телом запроса
+            (`IDEMPOTENCY_KEY_REUSED`).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: |
+            Заказ не прошёл проверку портала: изменились цены (`PRICE_CHANGED` — в `details`
+            актуальные цены), материал недоступен для клиента (`MATERIAL_NOT_AVAILABLE`),
+            некорректный адрес доставки (`INVALID_SHIP_TO`).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example:
+                type: https://portal.example.com/problems/price-changed
+                title: Цены изменились
+                status: 422
+                code: PRICE_CHANGED
+                detail: Итоговая сумма заказа изменилась с 154300.00 до 156120.00
+                correlationId: 3e2b6a90-7a2e-4c1d-8f0e-5b8a9c7d6e21
+                details:
+                  - { lineNo: 10, oldUnitPrice: 3100.00, newUnitPrice: 3145.50 }
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+    get:
+      tags: [Orders]
+      operationId: listOrders
+      summary: Список заказов клиента
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/OrderStatus' }
+          style: form
+          explode: false
+        - name: createdFrom
+          in: query
+          schema: { type: string, format: date }
+        - name: createdTo
+          in: query
+          schema: { type: string, format: date }
+        - name: cursor
+          in: query
+          description: Курсор следующей страницы из `nextCursor`
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Страница заказов, новые сверху
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/OrderSummary' }
+                  nextCursor:
+                    type: string
+                    nullable: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /orders/{orderId}:
+    get:
+      tags: [Orders]
+      operationId: getOrder
+      summary: Заказ с актуальным статусом
+      description: |
+        Статус берётся из базы портала, которая обновляется событиями от SAP-адаптера
+        и сверкой. Используется как fallback-поллинг, если SSE недоступен
+        (рекомендуемый интервал — 3 с первые 30 с, затем 15 с).
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: Заказ
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /orders/events:
+    get:
+      tags: [Orders]
+      operationId: streamOrderEvents
+      summary: Поток изменений статусов заказов текущего клиента (Server-Sent Events)
+      description: |
+        Долгоживущее соединение `text/event-stream`. Каждое событие — `OrderStatusEvent`,
+        `id` события — монотонный номер, поддерживается `Last-Event-ID` для догоняния
+        после переподключения. Раз в 25 с отправляется комментарий-heartbeat.
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Поток событий
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: Поток SSE; поле `data` каждого события — JSON `OrderStatusEvent`
+              example: |
+                id: 1842
+                event: order-status
+                data: {"orderId":"9b0d6c1e-3a1f-4f4a-9a57-1e0c3b8f2d11","orderNumber":"P-2026-000123456","status":"CONFIRMED","sapOrderNumber":"0012004587","occurredAt":"2026-11-30T09:15:12Z"}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /internal/orders/{orderId}/reconcile:
+    post:
+      tags: [Internal]
+      operationId: reconcileOrder
+      summary: Немедленно сверить заказ с SAP (поиск по номеру портала)
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '202':
+          description: Сверка запущена; результат придёт обычным событием статуса
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /internal/orders/{orderId}/resubmit:
+    post:
+      tags: [Internal]
+      operationId: resubmitOrder
+      summary: Повторно отправить заказ в статусе FAILED
+      description: |
+        Разрешено только из `FAILED`. Перед созданием адаптер всё равно выполняет
+        поиск заказа в SAP — ручной повтор не обходит защиту от дублей.
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '202':
+          description: Заказ возвращён в очередь отправки
+        '409':
+          description: Заказ не в статусе FAILED
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID, генерируется клиентом один раз на попытку оформления. Хранится 30 дней.
+      schema: { type: string, format: uuid }
+    CorrelationId:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      description: Сквозной идентификатор для логов и трассировки; если не передан — генерируется сервером
+      schema: { type: string, format: uuid }
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    BadRequest:
+      description: Некорректный запрос (валидация формата)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: Нет или просрочен токен
+    NotFound:
+      description: Заказ не найден или принадлежит другому клиенту
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    TooManyRequests:
+      description: Превышен лимит запросов
+      headers:
+        Retry-After:
+          schema: { type: integer }
+
+  schemas:
+    OrderStatus:
+      type: string
+      description: |
+        | Статус | Что видит клиент |
+        |---|---|
+        | ACCEPTED | Принят, передаётся в учётную систему |
+        | SUBMITTING | Регистрируется |
+        | VERIFYING | Проверяем регистрацию |
+        | CONFIRMED | Подтверждён, № SAP |
+        | REJECTED | Отклонён, причина |
+        | FAILED | Регистрация задерживается, менеджер уведомлён |
+      enum: [ACCEPTED, SUBMITTING, VERIFYING, CONFIRMED, REJECTED, FAILED]
+
+    PlaceOrderRequest:
+      type: object
+      required: [shipToId, items, expectedTotal]
+      properties:
+        shipToId:
+          type: string
+          maxLength: 10
+          description: Адрес доставки (ship-to) из справочника клиента
+        expectedTotal:
+          type: number
+          format: decimal
+          description: Сумма заказа, которую видел клиент; если не совпадает с расчётом сервера — 422 PRICE_CHANGED
+          example: 154300.00
+        items:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items: { $ref: '#/components/schemas/OrderItemRequest' }
+
+    OrderItemRequest:
+      type: object
+      required: [lineNo, materialNumber, quantity, uom]
+      properties:
+        lineNo: { type: integer, minimum: 1 }
+        materialNumber: { type: string, maxLength: 40 }
+        quantity: { type: number, exclusiveMinimum: true, minimum: 0 }
+        uom: { type: string, maxLength: 3 }
+
+    OrderItem:
+      allOf:
+        - $ref: '#/components/schemas/OrderItemRequest'
+        - type: object
+          required: [unitPrice]
+          properties:
+            unitPrice: { type: number, format: decimal }
+
+    OrderSummary:
+      type: object
+      required: [orderId, orderNumber, status, createdAt, total]
+      properties:
+        orderId: { type: string, format: uuid }
+        orderNumber: { type: string, example: P-2026-000123456 }
+        sapOrderNumber: { type: string, nullable: true, example: '0012004587' }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        total: { type: number, format: decimal, example: 154300.00 }
+        createdAt: { type: string, format: date-time }
+
+    Order:
+      allOf:
+        - $ref: '#/components/schemas/OrderSummary'
+        - type: object
+          required: [shipToId, items, updatedAt]
+          properties:
+            shipToId: { type: string }
+            rejection:
+              type: object
+              nullable: true
+              properties:
+                code: { type: string, example: CREDIT_LIMIT_EXCEEDED }
+                message: { type: string, example: 'Превышен кредитный лимит, обратитесь к менеджеру' }
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/OrderItem' }
+            updatedAt: { type: string, format: date-time }
+
+    OrderStatusEvent:
+      type: object
+      required: [orderId, orderNumber, status, occurredAt]
+      properties:
+        orderId: { type: string, format: uuid }
+        orderNumber: { type: string }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        sapOrderNumber: { type: string, nullable: true }
+        occurredAt: { type: string, format: date-time }
+
+    Problem:
+      type: object
+      description: RFC 7807 Problem Details
+      required: [type, title, status, code]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        code: { type: string, description: Машиночитаемый код ошибки }
+        detail: { type: string }
+        correlationId: { type: string, format: uuid }
+        details:
+          type: array
+          items: { type: object, additionalProperties: true }

@@ -1,0 +1,19 @@
+stateDiagram-v2
+    [*] --> NEW: получен order.submit
+    NEW --> IN_FLIGHT: CAS, attempt+1
+    RETRY_WAIT --> IN_FLIGHT: истёк delay, CAS
+
+    IN_FLIGHT --> SUCCEEDED: SAP вернул номер заказа
+    IN_FLIGHT --> REJECTED: бизнес-ошибка SAP
+    IN_FLIGHT --> RETRY_WAIT: заказ точно не создан<br/>(нет соединения, 429, 503 до обработки)
+    IN_FLIGHT --> UNKNOWN: результат неизвестен<br/>(таймаут, обрыв, 5xx, истёк lease)
+
+    UNKNOWN --> SUCCEEDED: поиск через T_safe нашёл заказ
+    UNKNOWN --> RETRY_WAIT: поиск через T_safe не нашёл заказ
+    UNKNOWN --> UNKNOWN: поиск не удался, backoff
+
+    RETRY_WAIT --> FAILED: попытки исчерпаны
+    FAILED --> RETRY_WAIT: ручной resubmit
+
+    SUCCEEDED --> [*]
+    REJECTED --> [*]

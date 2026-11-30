@@ -1,0 +1,27 @@
+sequenceDiagram
+    autonumber
+    actor C as Клиент
+    participant OS as Order Service
+    participant AD as SAP Adapter
+    participant DB as sap_integration
+    participant SAP as SAP S/4HANA
+    participant RJ as Сверка
+
+    AD->>DB: CAS NEW → IN_FLIGHT (attempt 1)
+    AD->>SAP: создать заказ (ключ P-2026-000123456)
+    SAP->>SAP: заказ 0012004587 создан
+    SAP--xAD: ответ потерян (обрыв / таймаут 60 с)
+    AD->>DB: IN_FLIGHT → UNKNOWN<br/>next_action_at = now + T_safe
+    AD->>OS: order.sap-status (VERIFYING)
+    OS-->>C: SSE: Проверяем регистрацию
+
+    Note over AD,SAP: повторного вызова создания НЕТ:<br/>из UNKNOWN создать нельзя
+
+    RJ->>DB: UNKNOWN и next_action_at наступил
+    RJ->>SAP: поиск: поле портала = P-2026-000123456
+    SAP-->>RJ: найден 0012004587
+    RJ->>DB: UNKNOWN → SUCCEEDED, sap_order_number
+    RJ->>OS: order.sap-status (CONFIRMED, source = RECONCILIATION)
+    OS-->>C: SSE: Подтверждён, № 0012004587
+
+    Note over RJ,SAP: если бы заказ НЕ нашёлся:<br/>UNKNOWN → RETRY_WAIT → обычная отправка через CAS

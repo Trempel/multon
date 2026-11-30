@@ -1,0 +1,36 @@
+sequenceDiagram
+    autonumber
+    actor C as Клиент (Angular)
+    participant OS as Order Service
+    participant DB as PostgreSQL
+    participant MQ as RabbitMQ
+    participant AD as SAP Adapter
+    participant SAP as SAP S/4HANA
+
+    C->>OS: POST /orders<br/>Idempotency-Key: K
+    OS->>OS: проверка цен, доступности, ship-to по реплике
+    rect rgba(127,127,127,0.08)
+    Note over OS,DB: одна транзакция
+    OS->>DB: INSERT orders (ACCEPTED), order_items
+    OS->>DB: INSERT outbox (order.submit.v1)
+    end
+    OS-->>C: 202 Accepted {orderId, orderNumber, status: ACCEPTED}
+    C->>OS: GET /orders/events (SSE)
+
+    loop каждые 500 мс
+        OS->>DB: SELECT outbox WHERE published_at IS NULL<br/>FOR UPDATE SKIP LOCKED
+        OS->>MQ: publish order.submit.v1 (publisher confirm)
+        OS->>DB: UPDATE outbox SET published_at
+    end
+
+    MQ->>AD: deliver order.submit.v1
+    AD->>DB: CAS sap_submission: NEW → IN_FLIGHT
+    AD->>SAP: создать заказ продаж<br/>(бизнес-ключ = orderNumber)
+    SAP-->>AD: 201 Created, VBELN 0012004587
+    AD->>DB: sap_submission → SUCCEEDED + outbox (CONFIRMED)
+    AD->>MQ: ack
+
+    AD->>MQ: publish order.sap-status.v1 (CONFIRMED)
+    MQ->>OS: deliver order.sap-status.v1
+    OS->>DB: orders → CONFIRMED, sap_order_number
+    OS-->>C: SSE: CONFIRMED, № SAP 0012004587

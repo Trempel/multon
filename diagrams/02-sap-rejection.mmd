@@ -1,0 +1,12 @@
+sequenceDiagram
+    participant AD as SAP Adapter
+    participant SAP as SAP S/4HANA
+    participant OS as Order Service
+    actor C as Клиент
+
+    AD->>SAP: создать заказ продаж
+    SAP-->>AD: 400 + сообщения SAP (тип E)
+    AD->>AD: сопоставить код SAP с кодом портала<br/>(CREDIT_LIMIT_EXCEEDED …)
+    AD->>OS: order.sap-status.v1 (REJECTED, причина)
+    OS-->>C: SSE: Отклонён — превышен кредитный лимит
+    OS->>OS: уведомление менеджеру клиента

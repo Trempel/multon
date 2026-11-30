@@ -1,0 +1,47 @@
+erDiagram
+    ORDERS ||--|{ ORDER_ITEMS : "содержит"
+    ORDERS ||--o{ OUTBOX : "события"
+    ORDERS ||..|| SAP_SUBMISSION : "1:1 по order_id (разные сервисы)"
+
+    ORDERS {
+        uuid id PK
+        varchar order_number UK "P-2026-000123456"
+        varchar customer_id "sold-to, UK вместе с idempotency_key"
+        uuid idempotency_key "UK вместе с customer_id"
+        char request_hash "SHA-256 тела запроса"
+        varchar status
+        varchar ship_to_id "адрес доставки"
+        numeric total_amount
+        varchar sap_order_number UK "номер заказа SAP (VBELN)"
+        varchar rejection_code "причина отказа SAP"
+        varchar rejection_message
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    ORDER_ITEMS {
+        uuid order_id PK,FK
+        int line_no PK
+        varchar material_number
+        numeric quantity
+        varchar uom
+        numeric unit_price
+    }
+    OUTBOX {
+        uuid id PK "= messageId"
+        uuid aggregate_id
+        varchar event_type
+        jsonb payload
+        timestamptz created_at
+        timestamptz published_at "NULL пока не опубликовано"
+    }
+    SAP_SUBMISSION {
+        uuid order_id PK
+        varchar portal_order_number UK
+        varchar state
+        int attempt
+        jsonb payload
+        varchar sap_order_number UK
+        timestamptz lease_until
+        timestamptz next_action_at
+        varchar last_error
+    }

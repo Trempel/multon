@@ -1,0 +1,229 @@
+asyncapi: 2.6.0
+id: urn:portal:orders:sap-integration
+info:
+  title: Order ↔ SAP integration messages
+  version: 1.0.0
+  description: |
+    Асинхронные контракты между Order Service и SAP Adapter через RabbitMQ.
+
+    Гарантии доставки: at-least-once (publisher confirms + durable quorum queues + manual ack).
+    Каждый получатель идемпотентен по бизнес-ключу заказа (`orderId` / `orderNumber`):
+    SAP Adapter — через условный переход состояния отправки (CAS), Order Service —
+    через допустимые переходы статуса заказа.
+
+    Общие AMQP-свойства каждого сообщения:
+    `message_id` = messageId, `correlation_id` = correlationId, `content_type` = application/json,
+    `delivery_mode` = 2 (persistent).
+
+servers:
+  rabbitmq:
+    url: amqps://rabbitmq.portal.internal:5671
+    protocol: amqp
+    protocolVersion: 0-9-1
+
+defaultContentType: application/json
+
+channels:
+  order.submit:
+    description: |
+      Команда «зарегистрировать заказ в SAP». Публикует Order Service (через outbox) в exchange
+      `orders` (topic). Слушает SAP Adapter из очереди `sap-adapter.order-submit`.
+
+      Повторы технических ошибок — через delay-очереди с TTL, которые по истечении TTL
+      возвращают сообщение в основную очередь (dead-letter):
+      `sap-adapter.order-submit.retry.10s`, `.retry.1m`, `.retry.5m`, `.retry.30m`.
+      После исчерпания попыток — `sap-adapter.order-submit.parking` (ручной разбор, алерт).
+      Сообщения, которые невозможно разобрать (poison), — `sap-adapter.order-submit.dlq`.
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: orders
+          type: topic
+          durable: true
+          autoDelete: false
+          vhost: /portal
+        queue:
+          name: sap-adapter.order-submit
+          durable: true
+          exclusive: false
+          autoDelete: false
+          vhost: /portal
+    subscribe:
+      operationId: onOrderSubmit
+      summary: SAP Adapter получает заказ на регистрацию
+      bindings:
+        amqp:
+          ack: true
+          deliveryMode: 2
+      message:
+        $ref: '#/components/messages/OrderSubmitV1'
+
+  order.sap-status:
+    description: |
+      События о ходе регистрации и последующих изменениях заказа в SAP. Публикует SAP Adapter
+      (через свой outbox) в exchange `sap-integration` (topic).
+      Слушатели:
+      - `order-service.sap-status` — обновляет статус заказа в портале;
+      - `notification.sap-status` — письма клиенту/менеджеру;
+      - экземпляры Order Service для SSE: каждый привязывает свою эксклюзивную
+        auto-delete очередь к fanout-exchange `portal.order-events` (переотправка после
+        фиксации статуса), чтобы событие дошло до того инстанса, где открыт SSE клиента.
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: sap-integration
+          type: topic
+          durable: true
+          autoDelete: false
+          vhost: /portal
+    publish:
+      operationId: publishSapStatus
+      message:
+        $ref: '#/components/messages/OrderSapStatusV1'
+
+components:
+  messages:
+    OrderSubmitV1:
+      messageId: order.submit.v1
+      name: order.submit.v1
+      title: Зарегистрировать заказ в SAP
+      headers:
+        $ref: '#/components/schemas/Headers'
+      payload:
+        $ref: '#/components/schemas/OrderSubmitPayload'
+      examples:
+        - name: typical
+          headers:
+            messageId: 5f0a1d6e-61a3-4c7a-a0c4-1b2f3e4d5a6b
+            correlationId: 3e2b6a90-7a2e-4c1d-8f0e-5b8a9c7d6e21
+            messageType: order.submit.v1
+            occurredAt: '2026-11-30T09:15:03Z'
+          payload:
+            orderId: 9b0d6c1e-3a1f-4f4a-9a57-1e0c3b8f2d11
+            orderNumber: P-2026-000123456
+            customerId: '0000104567'
+            shipToId: '0000412233'
+            totalAmount: 154300.00
+            items:
+              - { lineNo: 10, materialNumber: '100045871', quantity: 40, uom: ST, unitPrice: 3100.00 }
+              - { lineNo: 20, materialNumber: '100045990', quantity: 12.5, uom: KG, unitPrice: 2423.53 }
+
+    OrderSapStatusV1:
+      messageId: order.sap-status.v1
+      name: order.sap-status.v1
+      title: Изменение статуса заказа в SAP
+      headers:
+        $ref: '#/components/schemas/Headers'
+      payload:
+        $ref: '#/components/schemas/OrderSapStatusPayload'
+      examples:
+        - name: confirmed
+          headers:
+            messageId: 0c9d8e7f-6a5b-4c3d-2e1f-0a9b8c7d6e5f
+            correlationId: 3e2b6a90-7a2e-4c1d-8f0e-5b8a9c7d6e21
+            messageType: order.sap-status.v1
+            occurredAt: '2026-11-30T09:15:12Z'
+          payload:
+            orderId: 9b0d6c1e-3a1f-4f4a-9a57-1e0c3b8f2d11
+            orderNumber: P-2026-000123456
+            status: CONFIRMED
+            source: SAP
+            attempt: 1
+            sapOrderNumber: '0012004587'
+        - name: found-by-reconciliation
+          summary: Ответ на создание потерян, заказ найден в SAP поиском по номеру портала
+          payload:
+            orderId: 9b0d6c1e-3a1f-4f4a-9a57-1e0c3b8f2d11
+            orderNumber: P-2026-000123456
+            status: CONFIRMED
+            source: RECONCILIATION
+            attempt: 1
+            sapOrderNumber: '0012004587'
+        - name: rejected
+          payload:
+            orderId: 9b0d6c1e-3a1f-4f4a-9a57-1e0c3b8f2d11
+            orderNumber: P-2026-000123456
+            status: REJECTED
+            source: SAP
+            attempt: 1
+            rejection:
+              code: CREDIT_LIMIT_EXCEEDED
+              message: Превышен кредитный лимит
+              sapMessages:
+                - { type: E, id: V1, number: '154', text: 'Credit limit exceeded' }
+
+  schemas:
+    Headers:
+      type: object
+      required: [messageId, correlationId, messageType, occurredAt]
+      properties:
+        messageId: { type: string, format: uuid, description: Уникален для каждого сообщения; для трассировки и разбора инцидентов }
+        correlationId: { type: string, format: uuid, description: Сквозной ID от HTTP-запроса клиента }
+        messageType: { type: string }
+        occurredAt: { type: string, format: date-time }
+        attempt: { type: integer, description: Номер попытки обработки (для retry-очередей) }
+
+    OrderSubmitPayload:
+      type: object
+      required: [orderId, orderNumber, customerId, shipToId, items]
+      properties:
+        orderId: { type: string, format: uuid }
+        orderNumber:
+          type: string
+          description: Бизнес-ключ. Передаётся в SAP и используется для поиска созданного заказа.
+        customerId: { type: string, description: Sold-to (KUNNR) }
+        shipToId: { type: string }
+        totalAmount: { type: number }
+        items:
+          type: array
+          items:
+            type: object
+            required: [lineNo, materialNumber, quantity, uom]
+            properties:
+              lineNo: { type: integer }
+              materialNumber: { type: string }
+              quantity: { type: number }
+              uom: { type: string }
+              unitPrice: { type: number, description: Цена портала — справочно; SAP применяет своё ценообразование }
+
+    OrderSapStatusPayload:
+      type: object
+      required: [orderId, orderNumber, status, source]
+      properties:
+        orderId: { type: string, format: uuid }
+        orderNumber: { type: string }
+        status:
+          type: string
+          enum: [SUBMITTING, VERIFYING, CONFIRMED, REJECTED, FAILED, SAP_UPDATED]
+          description: |
+            SUBMITTING — отправка началась / повторяется;
+            VERIFYING — результат отправки неизвестен, ищем в SAP;
+            CONFIRMED — заказ зарегистрирован, есть номер SAP;
+            REJECTED — бизнес-отказ SAP;
+            FAILED — технические попытки исчерпаны;
+            SAP_UPDATED — изменения уже зарегистрированного заказа в SAP (подтверждение количеств, поставка, блокировка)
+        source: { type: string, enum: [SAP, RECONCILIATION, OPERATOR] }
+        attempt: { type: integer }
+        sapOrderNumber: { type: string }
+        rejection:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+            sapMessages:
+              type: array
+              items:
+                type: object
+                properties:
+                  type: { type: string }
+                  id: { type: string }
+                  number: { type: string }
+                  text: { type: string }
+        error:
+          type: object
+          description: Для FAILED — последняя техническая ошибка
+          properties:
+            code: { type: string }
+            message: { type: string }
